@@ -1256,9 +1256,15 @@ def menu_kuis() -> None:
 # (hanya untuk sesi itu) -> .streamlit/secrets.toml -> variabel lingkungan
 # GEMINI_API_KEY / GOOGLE_API_KEY.
 # =============================================================================
-# Model Flash yang gratis di paket gratis Gemini API dan bisa membaca gambar.
+# Model gratis di paket gratis Gemini API yang bisa membaca gambar.
 # Daftar model gratis: https://ai.google.dev/gemini-api/docs/pricing
-MODEL_AI = "gemini-3.6-flash"
+# Flash-Lite dipilih karena cepat (sekitar 1 detik) dan jarang penuh; model Flash biasa
+# sering membalas "503 high demand" pada paket gratis.
+MODEL_AI = "gemini-3.5-flash-lite"
+# Dicoba berurutan bila model sebelumnya sedang penuh (503) atau kuotanya habis (429).
+MODEL_CADANGAN = ["gemini-3.1-flash-lite", "gemini-3.6-flash"]
+KODE_GANTI_MODEL = {429, 500, 503, 504}
+BATAS_WAKTU_MS = 60_000    # batas tunggu satu permintaan ke Gemini
 NAMA_AI = "Kak Sely"
 AVATAR_AI = "👩‍🏫"
 AVATAR_SISWA = "🧑‍🎓"
@@ -1326,7 +1332,35 @@ def ambil_api_key() -> str | None:
 
 @st.cache_resource(show_spinner=False)
 def _buat_client(kunci: str) -> genai.Client:
-    return genai.Client(api_key=kunci)
+    # Pengulangan otomatis SDK dimatikan (bawaannya 5 kali dengan jeda makin lama, membuat aplikasi
+    # tampak macet). Sebagai gantinya, alir_jawaban() langsung pindah ke model cadangan.
+    return genai.Client(api_key=kunci, http_options=types.HttpOptions(
+        timeout=BATAS_WAKTU_MS, retry_options=types.HttpRetryOptions(attempts=1)))
+
+
+def alir_jawaban(client, system: str, contents: list, info: dict, saat_mulai=None):
+    """Generator potongan teks jawaban. Jika sebuah model sedang penuh atau kuotanya habis
+    sebelum sempat menjawab, model berikutnya di MODEL_CADANGAN dicoba."""
+    daftar = [MODEL_AI, *MODEL_CADANGAN]
+    config = types.GenerateContentConfig(system_instruction=system,
+                                         thinking_config=types.ThinkingConfig(thinking_level="LOW"))
+    for urutan, model in enumerate(daftar):
+        sudah_menjawab = False
+        try:
+            for potongan in client.models.generate_content_stream(model=model, contents=contents, config=config):
+                if potongan.candidates and potongan.candidates[0].finish_reason:
+                    info["selesai"] = potongan.candidates[0].finish_reason
+                if potongan.text:
+                    if not sudah_menjawab and saat_mulai:
+                        saat_mulai()
+                    sudah_menjawab = True
+                    yield potongan.text
+            info["model"] = model
+            return
+        except errors.APIError as e:
+            terakhir = urutan == len(daftar) - 1
+            if sudah_menjawab or terakhir or e.code not in KODE_GANTI_MODEL:
+                raise
 
 
 def riwayat_untuk_api(riwayat: list[dict]) -> list[types.Content]:
@@ -1346,20 +1380,14 @@ def jalankan_sely(system: str, contents: list) -> str | None:
         st.warning(PESAN_KUNCI)
         return None
     client = _buat_client(kunci)
-    info = {"selesai": None}
-
-    def alir():
-        for potongan in client.models.generate_content_stream(
-                model=MODEL_AI, contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system)):
-            if potongan.candidates and potongan.candidates[0].finish_reason:
-                info["selesai"] = potongan.candidates[0].finish_reason
-            if potongan.text:
-                yield potongan.text
+    info = {"selesai": None, "model": None}
+    mengetik = st.empty()
+    mengetik.caption(f"✍️ {NAMA_AI} sedang mengetik…")
 
     try:
-        teks = st.write_stream(alir())
+        teks = st.write_stream(alir_jawaban(client, system, contents, info, saat_mulai=mengetik.empty))
     except errors.APIError as e:
+        mengetik.empty()
         pesan = (e.message or "").lower()
         if e.code in (401, 403) or "api key" in pesan or "api_key" in pesan:
             st.error("API key Gemini tidak valid. Minta guru memeriksa pengaturan API key.")
@@ -1369,14 +1397,20 @@ def jalankan_sely(system: str, contents: list) -> str | None:
         elif e.code == 404:
             st.error(f"Model `{MODEL_AI}` tidak ditemukan. Minta guru mengganti `MODEL_AI` di app.py.")
         elif e.code and e.code >= 500:
-            st.error("Layanan AI sedang sibuk atau bermasalah. Coba lagi sebentar lagi.")
+            st.error(f"{NAMA_AI} sedang ramai dipakai banyak orang. Tunggu sebentar, lalu kirim lagi pertanyaanmu.")
         else:
             st.error(f"Permintaan ditolak oleh layanan AI: {e.message}")
         return None
+    except httpx2.TimeoutException:
+        mengetik.empty()
+        st.error(f"{NAMA_AI} terlalu lama menjawab. Coba kirim lagi pertanyaanmu.")
+        return None
     except (httpx2.HTTPError, OSError):
+        mengetik.empty()
         st.error("Tidak bisa terhubung ke layanan AI. Periksa koneksi internet.")
         return None
 
+    mengetik.empty()
     teks = teks if isinstance(teks, str) else "".join(map(str, teks))
     if not teks.strip():
         st.info("Maaf, Kak Sely tidak bisa membantu untuk itu. Yuk tanya hal lain tentang SPLDV!")

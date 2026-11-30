@@ -89,6 +89,59 @@ def test_sely_siapkan_gambar_dan_pesan():
         app.siapkan_gambar(b"bukan gambar")
 
 
+class _Potongan:
+    def __init__(self, text):
+        self.text = text
+        self.candidates = None
+
+
+class _KlienPalsu:
+    """Meniru client.models.generate_content_stream; model di `penuh` membalas 503."""
+    def __init__(self, penuh=(), kode=503):
+        self.penuh, self.kode, self.dicoba = set(penuh), kode, []
+        self.models = self
+
+    def generate_content_stream(self, model, contents, config):
+        from google.genai import errors
+        self.dicoba.append(model)
+        if model in self.penuh:
+            raise errors.APIError(self.kode, {"error": {"code": self.kode, "message": "high demand",
+                                                        "status": "UNAVAILABLE"}})
+        yield _Potongan("Halo ")
+        yield _Potongan(model)
+
+
+def test_sely_pindah_ke_model_cadangan_saat_penuh():
+    klien = _KlienPalsu(penuh={app.MODEL_AI})
+    info = {}
+    teks = "".join(app.alir_jawaban(klien, "sistem", "tanya", info))
+    assert klien.dicoba == [app.MODEL_AI, app.MODEL_CADANGAN[0]]
+    assert teks == f"Halo {app.MODEL_CADANGAN[0]}" and info["model"] == app.MODEL_CADANGAN[0]
+
+
+def test_sely_galat_jika_semua_model_penuh():
+    from google.genai import errors
+    semua = [app.MODEL_AI, *app.MODEL_CADANGAN]
+    klien = _KlienPalsu(penuh=semua)
+    with pytest.raises(errors.APIError):
+        list(app.alir_jawaban(klien, "sistem", "tanya", {}))
+    assert klien.dicoba == semua
+
+
+def test_sely_tidak_ganti_model_untuk_api_key_salah():
+    from google.genai import errors
+    klien = _KlienPalsu(penuh={app.MODEL_AI}, kode=400)
+    with pytest.raises(errors.APIError):
+        list(app.alir_jawaban(klien, "sistem", "tanya", {}))
+    assert klien.dicoba == [app.MODEL_AI]
+
+
+def test_sely_klien_tanpa_pengulangan_otomatis():
+    klien = app._buat_client("kunci-uji")
+    opsi = klien._api_client._http_options
+    assert opsi.retry_options.attempts == 1 and opsi.timeout == app.BATAS_WAKTU_MS
+
+
 def test_sely_riwayat_format_gemini():
     riwayat = [{"role": "user", "content": str(i)} if i % 2 == 0 else {"role": "assistant", "content": str(i)}
                for i in range(25)]
